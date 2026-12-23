@@ -1,5 +1,7 @@
 import os
 import sys
+import html
+import json
 import time
 import argparse
 import logging
@@ -7,6 +9,7 @@ import threading
 import smtplib
 from email.message import EmailMessage
 from datetime import datetime
+from pathlib import Path
 import requests
 from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template_string
@@ -16,13 +19,17 @@ load_dotenv()
 
 # Configuration
 PORTAL_URL = "https://vtu.internyet.in/internships?sort_by=latest&category_ids%5B%5D=1&category_ids%5B%5D=2&category_ids%5B%5D=9&internship_type=Free&internship_mode=Remote"
-API_URL = "https://vtuapi.internyet.in/api/v1/internships"
+API_URL = "https://vtuapi.internyet.in/api/v2/internships"
+STATE_FILE = Path(__file__).with_name("seen_internships.json")
 
-SENDER_EMAIL = os.getenv("SENDER_EMAIL", "your_email@gmail.com")
-SENDER_PASSWORD = os.getenv("SENDER_PASSWORD", "your_app_password")
-RECIPIENT_EMAIL = os.getenv("RECIPIENT_EMAIL", "prateekpkini2005@gmail.com")
+SENDER_EMAIL = os.getenv("SENDER_EMAIL", "your_email@gmail.com").strip()
+SENDER_PASSWORD = os.getenv("SENDER_PASSWORD", "your_app_password").replace(" ", "").strip()
+RECIPIENT_EMAIL = os.getenv("RECIPIENT_EMAIL", "prateekpkini2005@gmail.com").strip()
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_SECONDS", "60"))
 PORT = int(os.getenv("PORT", "10000"))
+
+PLACEHOLDER_EMAILS = {"", "your_email@gmail.com", "your_actual_gmail@gmail.com"}
+PLACEHOLDER_PASSWORDS = {"", "your_app_password", "your_16_character_app_password"}
 
 # Setup Logging
 logging.basicConfig(
@@ -37,9 +44,12 @@ monitor_status = {
     "is_running": True,
     "last_check_time": None,
     "total_tracked": 0,
+    "total_available": 0,
     "latest_internship": None,
+    "recent_internships": [],
     "total_alerts_sent": 0,
     "errors_count": 0,
+    "last_error": None,
     "recipient_email": RECIPIENT_EMAIL,
 }
 status_lock = threading.Lock()
@@ -53,32 +63,49 @@ HTML_DASHBOARD = """
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="refresh" content="60">
     <title>VTU Internship Monitor</title>
     <style>
         body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background: #0f172a; color: #f8fafc; padding: 20px; margin: 0; display: flex; justify-content: center; align-items: center; min-height: 100vh; }
-        .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 28px; max-width: 580px; width: 100%; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.3); }
+        .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 28px; max-width: 640px; width: 100%; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.3); }
         .badge { background: #10b981; color: #ffffff; padding: 4px 10px; border-radius: 9999px; font-size: 13px; font-weight: 600; display: inline-block; }
+        .badge-error { background: #ef4444; }
         h1 { margin-top: 12px; margin-bottom: 6px; font-size: 22px; color: #ffffff; }
         p.sub { color: #94a3b8; font-size: 14px; margin-top: 0; margin-bottom: 20px; }
-        .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 20px; }
+        .stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 20px; }
         .stat-box { background: #0f172a; padding: 14px; border-radius: 8px; border: 1px solid #334155; }
-        .stat-label { font-size: 12px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; }
+        .stat-label { font-size: 11px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; }
         .stat-value { font-size: 18px; font-weight: bold; color: #38bdf8; }
         .detail-box { background: #0f172a; padding: 14px; border-radius: 8px; border: 1px solid #334155; font-size: 14px; margin-bottom: 16px; }
-        .btn { display: inline-block; background: #2563eb; color: #ffffff; text-decoration: none; padding: 8px 16px; border-radius: 6px; font-weight: 600; font-size: 13px; margin-top: 8px; }
+        .error-box { background: #450a0a; border: 1px solid #991b1b; color: #fecaca; padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 16px; }
+        .list-title { font-size: 13px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; margin: 0 0 8px 0; }
+        .item { padding: 10px 0; border-top: 1px solid #334155; }
+        .item:first-child { border-top: none; padding-top: 2px; }
+        .item a { color: #60a5fa; text-decoration: none; font-weight: 600; }
+        .item a:hover { text-decoration: underline; }
+        .item-meta { color: #94a3b8; font-size: 12px; margin-top: 2px; }
+        .btn { display: inline-block; background: #2563eb; color: #ffffff; text-decoration: none; padding: 8px 16px; border-radius: 6px; font-weight: 600; font-size: 13px; margin-top: 4px; }
         .btn:hover { background: #1d4ed8; }
     </style>
 </head>
 <body>
     <div class="card">
+        {% if status.last_error %}
+        <span class="badge badge-error">● Fetch Error — Retrying</span>
+        {% else %}
         <span class="badge">● Active &amp; Polling</span>
+        {% endif %}
         <h1>VTU Internship Monitor</h1>
-        <p class="sub">Automated real-time scanner for Free &amp; Remote VTU internships</p>
-        
+        <p class="sub">Automated real-time scanner for Free &amp; Remote VTU internships (API v2)</p>
+
         <div class="stat-grid">
             <div class="stat-box">
-                <div class="stat-label">Tracked Internships</div>
+                <div class="stat-label">Tracked IDs</div>
                 <div class="stat-value">{{ status.total_tracked }}</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-label">Available on VTU</div>
+                <div class="stat-value">{{ status.total_available }}</div>
             </div>
             <div class="stat-box">
                 <div class="stat-label">Alerts Fired</div>
@@ -86,18 +113,31 @@ HTML_DASHBOARD = """
             </div>
         </div>
 
+        {% if status.last_error %}
+        <div class="error-box">
+            <strong>Last Error:</strong> {{ status.last_error }}
+        </div>
+        {% endif %}
+
         <div class="detail-box">
             <strong>📧 Recipient:</strong> {{ status.recipient_email }}<br>
             <strong>⏱️ Last Checked:</strong> {{ status.last_check_time or "Initializing..." }}<br>
-            {% if status.latest_internship %}
-            <div style="margin-top: 8px; padding-top: 8px; border-top: 1px solid #334155;">
-                <strong>🆕 Latest Detected:</strong><br>
-                {{ status.latest_internship }}
-            </div>
-            {% endif %}
+            <strong>⚠️ Errors:</strong> {{ status.errors_count }}
         </div>
 
-        <a class="btn" href="{{ portal_url }}" target="_blank">Open VTU Portal Filter &rarr;</a>
+        {% if status.recent_internships %}
+        <div class="detail-box">
+            <p class="list-title">Latest Free &amp; Remote Internships</p>
+            {% for item in status.recent_internships %}
+            <div class="item">
+                <a href="{{ item.url }}" target="_blank" rel="noopener">{{ item.title }}</a>
+                <div class="item-meta">{{ item.company }} · {{ item.duration }} · Deadline: {{ item.deadline }}</div>
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+
+        <a class="btn" href="{{ portal_url }}" target="_blank" rel="noopener">Open VTU Portal Filter &rarr;</a>
     </div>
 </body>
 </html>
@@ -122,10 +162,73 @@ def health():
         }), 200
 
 
+def load_known_ids():
+    """Load previously seen internship IDs from disk if available."""
+    try:
+        if STATE_FILE.exists():
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return set(data), True
+    except Exception as e:
+        logger.warning(f"Could not read state file {STATE_FILE.name}: {e}")
+    return set(), False
+
+
+def save_known_ids(known_ids):
+    """Persist seen internship IDs to disk so restarts remember them."""
+    try:
+        STATE_FILE.write_text(
+            json.dumps(sorted(known_ids)),
+            encoding="utf-8"
+        )
+    except Exception as e:
+        logger.warning(f"Could not save state file {STATE_FILE.name}: {e}")
+
+
+def format_internship_fields(item):
+    """Normalize internship fields across VTU API v2/v1 response shapes."""
+    title = item.get("title") or "Untitled Internship"
+    company_obj = item.get("company")
+    if isinstance(company_obj, dict):
+        company = company_obj.get("name") or "N/A"
+    else:
+        company = item.get("company_name") or "N/A"
+    slug = item.get("slug") or ""
+    item_url = f"https://vtu.internyet.in/internships/{slug}" if slug else PORTAL_URL
+
+    raw_duration = item.get("duration")
+    if raw_duration is None or str(raw_duration).strip() == "":
+        duration = "N/A"
+    else:
+        duration_str = str(raw_duration).strip()
+        duration = f"{duration_str} month(s)" if duration_str.isdigit() else duration_str
+
+    work_mode = item.get("work_mode") or item.get("workMode") or "Remote"
+    internship_type = item.get("type") or "Free"
+    deadline = item.get("deadline") or "N/A"
+    raw_positions = item.get("total_positions")
+    if raw_positions is None:
+        raw_positions = item.get("number_of_positions")
+    positions = str(raw_positions) if raw_positions not in (None, "") else "N/A"
+    desc = (item.get("description") or "").strip()
+
+    return {
+        "title": title,
+        "company": company,
+        "url": item_url,
+        "duration": duration,
+        "work_mode": work_mode,
+        "type": internship_type,
+        "deadline": deadline,
+        "positions": positions,
+        "description": desc,
+    }
+
+
 def fetch_latest_internships():
     """
-    Fetch internship listings directly from the VTU Internyet API.
-    Returns a list of dicts representing the internships.
+    Fetch internship listings directly from the VTU Internyet API v2.
+    Returns (items_list, total_available_count).
     """
     params = {
         "sort_by": "latest",
@@ -144,20 +247,51 @@ def fetch_latest_internships():
         response.raise_for_status()
         data = response.json()
 
-        if isinstance(data, dict) and "data" in data:
-            raw_data = data["data"]
-            if isinstance(raw_data, dict) and "data" in raw_data:
-                return raw_data["data"]
-            elif isinstance(raw_data, list):
-                return raw_data
+        items = []
+        total_available = 0
+        if isinstance(data, dict):
+            meta = data.get("meta")
+            if isinstance(meta, dict):
+                pagination = meta.get("pagination")
+                if isinstance(pagination, dict):
+                    total_available = int(pagination.get("total") or 0)
 
-        logger.warning("Unexpected API response structure.")
-        return []
+            raw_data = data.get("data")
+            if isinstance(raw_data, list):
+                items = raw_data
+            elif isinstance(raw_data, dict) and isinstance(raw_data.get("data"), list):
+                items = raw_data["data"]
+            else:
+                raise ValueError("Unexpected API response structure.")
+        else:
+            raise ValueError("Unexpected API response type.")
+
+        with status_lock:
+            monitor_status["last_error"] = None
+
+        return items, (total_available or len(items))
     except Exception as e:
         logger.error(f"Error fetching from VTU API: {e}")
         with status_lock:
             monitor_status["errors_count"] += 1
-        return []
+            monitor_status["last_error"] = str(e)
+        return [], None
+
+
+def update_dashboard_snapshot(items, known_ids, total_available):
+    """Update shared state displayed by the Flask dashboard and /health."""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    recent = [format_internship_fields(item) for item in items[:5]]
+
+    with status_lock:
+        monitor_status["last_check_time"] = now_str
+        monitor_status["total_tracked"] = len(known_ids)
+        if total_available is not None:
+            monitor_status["total_available"] = total_available
+        if recent:
+            first = recent[0]
+            monitor_status["latest_internship"] = f"{first['title']} ({first['company']})"
+            monitor_status["recent_internships"] = recent
 
 
 def build_email_content(new_internships):
@@ -168,63 +302,57 @@ def build_email_content(new_internships):
     subject = f"🚨 VTU Internship Alert: {count} New Free/Remote Listing{'s' if count > 1 else ''} Found!"
 
     text_lines = [
-        f"🚨 A new internship update was detected on the VTU Portal!",
-        f"",
+        "🚨 A new internship update was detected on the VTU Portal!",
+        "",
         f"Portal Filter: {PORTAL_URL}",
-        f"",
+        "",
         f"--- New Listings ({count}) ---",
     ]
 
-    for item in new_internships:
-        title = item.get("title", "Untitled Internship")
-        company = item.get("company", {}).get("name") if isinstance(item.get("company"), dict) else item.get("company_name", "N/A")
-        slug = item.get("slug", "")
-        item_url = f"https://vtu.internyet.in/internships/{slug}" if slug else PORTAL_URL
-        duration = item.get("duration", "N/A")
-        work_mode = item.get("workMode", "Remote")
-        deadline = item.get("deadline", "N/A")
-        positions = item.get("number_of_positions", "N/A")
-        desc = item.get("description", "")
-        if desc and len(desc) > 200:
-            desc = desc[:200] + "..."
-
-        text_lines.append(f"\n• {title}")
-        text_lines.append(f"  Company:   {company}")
-        text_lines.append(f"  Mode/Type: {work_mode} | {item.get('type', 'Free')}")
-        text_lines.append(f"  Duration:  {duration} month(s) | Positions: {positions}")
-        text_lines.append(f"  Deadline:  {deadline}")
-        text_lines.append(f"  Apply:     {item_url}")
-        if desc:
-            text_lines.append(f"  Details:   {desc}")
-
-    text_body = "\n".join(text_lines)
-
     items_html = ""
-    for item in new_internships:
-        title = item.get("title", "Untitled Internship")
-        company = item.get("company", {}).get("name") if isinstance(item.get("company"), dict) else item.get("company_name", "N/A")
-        slug = item.get("slug", "")
-        item_url = f"https://vtu.internyet.in/internships/{slug}" if slug else PORTAL_URL
-        duration = item.get("duration", "N/A")
-        work_mode = item.get("workMode", "Remote")
-        deadline = item.get("deadline", "N/A")
-        positions = item.get("number_of_positions", "N/A")
-        desc = item.get("description", "")
-        if desc and len(desc) > 250:
-            desc = desc[:250] + "..."
+    for raw_item in new_internships:
+        item = format_internship_fields(raw_item)
+        text_desc = item["description"]
+        if len(text_desc) > 200:
+            text_desc = text_desc[:200] + "..."
+
+        text_lines.append(f"\n• {item['title']}")
+        text_lines.append(f"  Company:   {item['company']}")
+        text_lines.append(f"  Mode/Type: {item['work_mode']} | {item['type']}")
+        text_lines.append(f"  Duration:  {item['duration']} | Positions: {item['positions']}")
+        text_lines.append(f"  Deadline:  {item['deadline']}")
+        text_lines.append(f"  Apply:     {item['url']}")
+        if text_desc:
+            text_lines.append(f"  Details:   {text_desc}")
+
+        html_desc = item["description"]
+        if len(html_desc) > 250:
+            html_desc = html_desc[:250] + "..."
+
+        esc_title = html.escape(item["title"])
+        esc_company = html.escape(item["company"])
+        esc_mode = html.escape(item["work_mode"])
+        esc_type = html.escape(item["type"])
+        esc_duration = html.escape(item["duration"])
+        esc_positions = html.escape(item["positions"])
+        esc_deadline = html.escape(item["deadline"])
+        esc_url = html.escape(item["url"], quote=True)
+        esc_desc = html.escape(html_desc)
 
         items_html += f"""
         <div style="border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin-bottom: 16px; background-color: #ffffff;">
-            <h3 style="margin: 0 0 8px 0; color: #1e3a8a; font-size: 18px;">{title}</h3>
-            <p style="margin: 4px 0; color: #475569; font-weight: bold;">🏢 Company: <span style="color: #0f172a;">{company}</span></p>
-            <p style="margin: 4px 0; color: #475569;">📍 Mode: <span style="color: #059669; font-weight: 600;">{work_mode}</span> | 💰 Type: <span style="color: #2563eb; font-weight: 600;">{item.get('type', 'Free')}</span></p>
-            <p style="margin: 4px 0; color: #475569;">⏳ Duration: {duration} months | 👥 Positions: {positions} | 📅 Deadline: {deadline}</p>
-            {f'<p style="margin: 8px 0; font-size: 14px; color: #64748b; line-height: 1.4;">{desc}</p>' if desc else ''}
+            <h3 style="margin: 0 0 8px 0; color: #1e3a8a; font-size: 18px;">{esc_title}</h3>
+            <p style="margin: 4px 0; color: #475569; font-weight: bold;">🏢 Company: <span style="color: #0f172a;">{esc_company}</span></p>
+            <p style="margin: 4px 0; color: #475569;">📍 Mode: <span style="color: #059669; font-weight: 600;">{esc_mode}</span> | 💰 Type: <span style="color: #2563eb; font-weight: 600;">{esc_type}</span></p>
+            <p style="margin: 4px 0; color: #475569;">⏳ Duration: {esc_duration} | 👥 Positions: {esc_positions} | 📅 Deadline: {esc_deadline}</p>
+            {f'<p style="margin: 8px 0; font-size: 14px; color: #64748b; line-height: 1.4;">{esc_desc}</p>' if esc_desc else ''}
             <div style="margin-top: 12px;">
-                <a href="{item_url}" style="background-color: #2563eb; color: #ffffff; padding: 8px 16px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">View & Apply &rarr;</a>
+                <a href="{esc_url}" style="background-color: #2563eb; color: #ffffff; padding: 8px 16px; text-decoration: none; border-radius: 6px; font-weight: bold; display: inline-block;">View &amp; Apply &rarr;</a>
             </div>
         </div>
         """
+
+    text_body = "\n".join(text_lines)
 
     html_body = f"""
     <!DOCTYPE html>
@@ -237,7 +365,7 @@ def build_email_content(new_internships):
             </div>
             {items_html}
             <div style="margin-top: 24px; padding-top: 16px; border-top: 1px solid #e2e8f0; font-size: 12px; color: #94a3b8; text-align: center;">
-                <p>Sent by VTU Internship Monitor. <a href="{PORTAL_URL}">Open Portal Filter</a></p>
+                <p>Sent by VTU Internship Monitor. <a href="{html.escape(PORTAL_URL, quote=True)}">Open Portal Filter</a></p>
             </div>
         </div>
     </body>
@@ -251,7 +379,7 @@ def send_email_alert(new_internships):
     """
     Sends an instant email alert via Gmail SMTP SSL.
     """
-    if SENDER_EMAIL in ("your_email@gmail.com", "") or SENDER_PASSWORD in ("your_app_password", ""):
+    if SENDER_EMAIL.lower() in PLACEHOLDER_EMAILS or SENDER_PASSWORD.lower() in PLACEHOLDER_PASSWORDS:
         logger.warning(
             "⚠️  Gmail credentials not configured! Please set SENDER_EMAIL and SENDER_PASSWORD in your .env or environment variables."
         )
@@ -286,28 +414,42 @@ def run_monitor(single_run=False):
     """
     logger.info("=" * 60)
     logger.info("🚀 Starting VTU Internship Monitor Background Thread")
+    logger.info(f"📍 API Endpoint  : {API_URL}")
     logger.info(f"📍 Target Portal : {PORTAL_URL}")
     logger.info(f"📧 Recipient     : {RECIPIENT_EMAIL}")
     logger.info(f"⏱️  Interval      : Every {CHECK_INTERVAL} seconds")
     logger.info("=" * 60)
 
-    # Initial snapshot
-    initial_items = fetch_latest_internships()
-    known_ids = {item["id"] for item in initial_items if "id" in item}
+    known_ids, baseline_initialized = load_known_ids()
+    if baseline_initialized:
+        logger.info(f"Loaded {len(known_ids)} previously seen internship ID(s) from {STATE_FILE.name}.")
 
-    with status_lock:
-        monitor_status["last_check_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        monitor_status["total_tracked"] = len(known_ids)
-        if initial_items:
-            first = initial_items[0]
-            company = first.get("company", {}).get("name") if isinstance(first.get("company"), dict) else first.get("company_name", "N/A")
-            monitor_status["latest_internship"] = f"{first.get('title')} ({company})"
-
-    logger.info(f"Initial sync complete: tracking {len(known_ids)} existing internships.")
-
+    # Initial sync
+    initial_items, total_available = fetch_latest_internships()
     if initial_items:
-        first = initial_items[0]
-        logger.info(f"Latest existing: [{first.get('id')}] {first.get('title')}")
+        initial_ids = {item["id"] for item in initial_items if "id" in item}
+        if not baseline_initialized:
+            known_ids = initial_ids
+            baseline_initialized = True
+            save_known_ids(known_ids)
+            logger.info(f"Initial sync complete: tracking {len(known_ids)} existing internships ({total_available} total on VTU).")
+        else:
+            new_ids = initial_ids - known_ids
+            if new_ids:
+                new_items = [item for item in initial_items if item.get("id") in new_ids]
+                logger.info(f"🔔 Found {len(new_items)} new internship(s) since last run!")
+                if send_email_alert(new_items):
+                    known_ids.update(new_ids)
+                    save_known_ids(known_ids)
+            else:
+                logger.info(f"Initial sync complete: no new internships since last run ({total_available} total on VTU).")
+
+        first = format_internship_fields(initial_items[0])
+        logger.info(f"Latest listing: [{initial_items[0].get('id')}] {first['title']} ({first['company']})")
+    else:
+        logger.warning("Initial sync returned no internships. Will retry without sending false alerts.")
+
+    update_dashboard_snapshot(initial_items, known_ids, total_available)
 
     if single_run:
         logger.info("Single run flag set. Exiting background loop.")
@@ -316,16 +458,20 @@ def run_monitor(single_run=False):
     while True:
         try:
             time.sleep(CHECK_INTERVAL)
-            current_items = fetch_latest_internships()
+            current_items, total_available = fetch_latest_internships()
             if not current_items:
                 continue
 
             current_ids = {item["id"] for item in current_items if "id" in item}
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-            with status_lock:
-                monitor_status["last_check_time"] = now_str
-                monitor_status["total_tracked"] = len(current_ids)
+            # If initial sync had failed, establish baseline on the first successful fetch
+            if not baseline_initialized:
+                known_ids = current_ids
+                baseline_initialized = True
+                save_known_ids(known_ids)
+                update_dashboard_snapshot(current_items, known_ids, total_available)
+                logger.info(f"Baseline sync complete after retry: tracking {len(known_ids)} existing internships.")
+                continue
 
             # Check for brand new internship IDs
             new_ids = current_ids - known_ids
@@ -335,15 +481,13 @@ def run_monitor(single_run=False):
                 for item in new_items:
                     logger.info(f"  + [{item.get('id')}] {item.get('title')}")
 
-                send_email_alert(new_items)
-                known_ids.update(new_ids)
+                if send_email_alert(new_items):
+                    known_ids.update(new_ids)
+                    save_known_ids(known_ids)
+                else:
+                    logger.warning("Alert email failed; keeping new ID(s) unmarked so the next poll retries.")
 
-                with status_lock:
-                    first_new = new_items[0]
-                    company = first_new.get("company", {}).get("name") if isinstance(first_new.get("company"), dict) else first_new.get("company_name", "N/A")
-                    monitor_status["latest_internship"] = f"{first_new.get('title')} ({company})"
-            else:
-                logger.debug(f"Check completed: no new internships. (Total tracked: {len(known_ids)})")
+            update_dashboard_snapshot(current_items, known_ids, total_available)
 
         except Exception as e:
             logger.error(f"Unexpected error in monitor loop: {e}")
@@ -361,9 +505,9 @@ def send_test_email():
         "company": {"name": "Test Technologies"},
         "slug": "test-internship",
         "type": "Free",
-        "workMode": "Remote",
-        "duration": "3",
-        "number_of_positions": 10,
+        "work_mode": "Remote",
+        "duration": "3 month",
+        "total_positions": 10,
         "deadline": datetime.now().strftime("%Y-%m-%d"),
         "description": "This is a test notification from VTU Internship Monitor confirming your Gmail SMTP setup is working correctly."
     }]

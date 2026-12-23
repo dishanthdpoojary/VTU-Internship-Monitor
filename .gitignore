@@ -1,4 +1,5 @@
 .env
+seen_internships.json
 __pycache__/
 *.py[cod]
 .venv/

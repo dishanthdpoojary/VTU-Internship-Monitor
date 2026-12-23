@@ -9,7 +9,7 @@ Automated Python service that continuously monitors the **VTU Portal (Internyet)
 The VTU Internyet portal is a client-side Single Page Application (React/Vite). Plain HTML scraping of `vtu.internyet.in` returns only an empty `<div id="root"></div>`, which would cause standard CSS selectors to always fail.
 
 This monitor connects directly to the underlying official VTU REST API:
-- **API Endpoint:** `https://vtuapi.internyet.in/api/v1/internships`
+- **API Endpoint:** `https://vtuapi.internyet.in/api/v2/internships`
 - **Filters:**
   - `sort_by=latest`
   - `category_ids[]=1, 2, 9`
