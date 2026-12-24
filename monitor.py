@@ -8,7 +8,7 @@ import logging
 import threading
 import smtplib
 from email.message import EmailMessage
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import requests
 from dotenv import load_dotenv
@@ -16,6 +16,8 @@ from flask import Flask, jsonify, render_template_string
 
 # Load environment variables from .env file if available
 load_dotenv()
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 # Configuration
 PORTAL_URL = "https://vtu.internyet.in/internships?sort_by=latest&category_ids%5B%5D=1&category_ids%5B%5D=2&category_ids%5B%5D=9&internship_type=Free&internship_mode=Remote"
@@ -31,12 +33,15 @@ PORT = int(os.getenv("PORT", "10000"))
 PLACEHOLDER_EMAILS = {"", "your_email@gmail.com", "your_actual_gmail@gmail.com"}
 PLACEHOLDER_PASSWORDS = {"", "your_app_password", "your_16_character_app_password"}
 
-# Setup Logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S"
-)
+# Setup Logging (IST timestamps)
+class ISTFormatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):
+        dt = datetime.fromtimestamp(record.created, tz=IST)
+        return dt.strftime(datefmt or "%Y-%m-%d %I:%M:%S %p IST")
+
+handler = logging.StreamHandler()
+handler.setFormatter(ISTFormatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %I:%M:%S %p IST"))
+logging.basicConfig(level=logging.INFO, handlers=[handler])
 logger = logging.getLogger("VTU_Monitor")
 
 # Global Monitor State (for web dashboard & health check)
@@ -280,7 +285,7 @@ def fetch_latest_internships():
 
 def update_dashboard_snapshot(items, known_ids, total_available):
     """Update shared state displayed by the Flask dashboard and /health."""
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now(IST).strftime("%Y-%m-%d %I:%M:%S %p IST")
     recent = [format_internship_fields(item) for item in items[:5]]
 
     with status_lock:
@@ -508,7 +513,7 @@ def send_test_email():
         "work_mode": "Remote",
         "duration": "3 month",
         "total_positions": 10,
-        "deadline": datetime.now().strftime("%Y-%m-%d"),
+        "deadline": datetime.now(IST).strftime("%Y-%m-%d"),
         "description": "This is a test notification from VTU Internship Monitor confirming your Gmail SMTP setup is working correctly."
     }]
     if send_email_alert(sample_data):
